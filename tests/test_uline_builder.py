@@ -6,6 +6,7 @@ The committed page samples in uline_samples/ are the parser fixtures.
 
 import asyncio
 import json
+import shutil
 import pathlib
 import sys
 import tempfile
@@ -966,9 +967,11 @@ class DialogLogic(unittest.TestCase):
 
         self.assertEqual(len(dialog._lines), 1)  # the line is added anyway
         self.assertIn("out of stock", dialog._status.text())
-        column = dmod.CACHE_COLUMNS.index("In Stock")
-        cell = dialog._cache_table.item(0, column)
-        self.assertEqual(cell.text(), "No")
+        # The "In Stock" column was removed from the table; the flag itself
+        # still lives on the cached item and still shows in the add status.
+        self.assertNotIn("In Stock", dmod.CACHE_COLUMNS)
+        self.assertEqual(dialog._cache_table.columnCount(), len(dmod.CACHE_COLUMNS))
+        self.assertFalse(dialog._cache["S-4307"].in_stock)
 
 
 class PdfPrintTab(unittest.TestCase):
@@ -1345,6 +1348,489 @@ class ColumnWidths(unittest.TestCase):
         self.assertEqual(widths[3], char * 6 + 12)  # Unit
         # a later column follows its header text, not a char cap
         self.assertGreater(widths[8], metrics.horizontalAdvance("Line Total"))
+
+
+class ColumnSorting(unittest.TestCase):
+    """Header clicks sort the display only: the order, the quantities, and the
+    cache itself stay exactly as they were."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        workdir = pathlib.Path(tempfile.mkdtemp())
+        uline_cache.CACHE_PATH = workdir / "uline_cache.json"
+        uline_order.DRAFT_PATH = workdir / "uline_draft.json"
+
+    def _dialog(self):
+        from tp_deck import uline_dialog as dmod
+
+        return dmod.UlineDialog(parent=None, runner=None,
+                                settings={"uline_export_dir": "Original"})
+
+    def _fill_order(self, dialog):
+        # Three lines whose Sets To Buy are 5, 1 and 10: a lexicographic sort
+        # would order them 1, 10, 5, so the test tells numeric from text, and
+        # the ascending order differs from the original so the sort is proven.
+        dialog._lines = [
+            uline_order.OrderLine(item="S-1", name="Alpha", units_per_set=10,
+                                  needed_units=50, sets=5),
+            uline_order.OrderLine(item="S-2", name="Beta", units_per_set=5,
+                                  needed_units=5, sets=1),
+            uline_order.OrderLine(item="S-3", name="Gamma", units_per_set=1,
+                                  needed_units=10, sets=10),
+        ]
+        dialog._refresh_order_table()
+        dialog._save_draft()  # the draft on disk keeps the original order
+
+    def _column_texts(self, table, column):
+        return [table.item(row, column).text() for row in range(table.rowCount())]
+
+    def test_order_tab_sorts_sets_numerically_and_reverses(self):
+        dialog = self._dialog()
+        self._fill_order(dialog)
+        header = dialog._order_table.horizontalHeader()
+
+        dialog._on_order_header(6)  # Sets To Buy, ascending
+        self.assertEqual(self._column_texts(dialog._order_table, 0),
+                         ["S-2", "S-1", "S-3"])  # sets 1, 5, 10
+        self.assertEqual(header.sortIndicatorSection(), 6)
+
+        dialog._on_order_header(6)  # same column again reverses
+        self.assertEqual(self._column_texts(dialog._order_table, 0),
+                         ["S-3", "S-1", "S-2"])  # sets 10, 5, 1
+
+        dialog._on_order_header(2)  # a different column starts ascending
+        self.assertEqual(self._column_texts(dialog._order_table, 0),
+                         ["S-1", "S-2", "S-3"])  # Alpha, Beta, Gamma
+        self.assertEqual(header.sortIndicatorSection(), 2)
+
+    def test_sorting_does_not_touch_the_order_or_the_draft(self):
+        dialog = self._dialog()
+        self._fill_order(dialog)
+        before = [(line.item, line.sets, line.needed_units) for line in dialog._lines]
+        dialog._on_order_header(6)
+        dialog._on_order_header(6)
+        after = [(line.item, line.sets, line.needed_units) for line in dialog._lines]
+        self.assertEqual(before, after)
+        # The draft on disk keeps its original order.
+        saved = uline_order.load_draft()
+        self.assertEqual([line.item for line in saved], ["S-1", "S-2", "S-3"])
+
+    def test_edits_and_removals_land_on_the_right_line_while_sorted(self):
+        dialog = self._dialog()
+        self._fill_order(dialog)
+        dialog._on_order_header(6)  # ascending: S-2 (1), S-1 (5), S-3 (10)
+        # Edit the first visible row (S-2, sets 1) to 3 packs.
+        cell = dialog._order_table.item(0, 6)
+        dialog._updating = True
+        cell.setText("3")
+        dialog._updating = False
+        dialog._on_order_changed(cell)
+        line = next(line for line in dialog._lines if line.item == "S-2")
+        self.assertEqual(line.sets, 3)
+        self.assertEqual(line.needed_units, 15)  # 3 packs x 5 units
+        # Remove the second visible row (S-1) through the mapped selection.
+        dialog._order_table.item(1, 0).setSelected(True)
+        dialog._remove_selected()
+        self.assertEqual([line.item for line in dialog._lines], ["S-2", "S-3"])
+
+    def test_cache_tab_sorts_price_numerically_and_keeps_blanks_last(self):
+        dialog = self._dialog()
+        dialog._cache = {
+            "S-9": UlineItem(item="S-9", name="Cheap", price=2.5, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 2.5),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked="2026-01-02"),
+            "S-10": UlineItem(item="S-10", name="Pricey", price=10.0, units_per_set=1,
+                              unit="Each", min_sets=1, base_unit="Each",
+                              tiers=((1, 10.0),), aliases=(), url="", in_stock=True,
+                              note="", added="", checked=""),
+            "S-1": UlineItem(item="S-1", name="Mid", price=5.0, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 5.0),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked="2026-01-01"),
+        }
+        dialog._refresh_cache_table()
+
+        dialog._on_cache_header(5)  # Price ascending: 2.5, 5, 10 — not 10, 2.5, 5
+        self.assertEqual(self._column_texts(dialog._cache_table, 0),
+                         ["S-9", "S-1", "S-10"])
+
+        dialog._on_cache_header(7)  # Checked: the blank date stays at the bottom
+        self.assertEqual(self._column_texts(dialog._cache_table, 0),
+                         ["S-1", "S-9", "S-10"])
+        dialog._on_cache_header(7)  # reversed: blank still last, dates descending
+        self.assertEqual(self._column_texts(dialog._cache_table, 0),
+                         ["S-9", "S-1", "S-10"])
+
+    def test_selected_item_maps_through_the_sort_order(self):
+        dialog = self._dialog()
+        dialog._cache = {
+            "S-2": UlineItem(item="S-2", name="B", price=2.0, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 2.0),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked=""),
+            "S-1": UlineItem(item="S-1", name="A", price=1.0, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 1.0),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked=""),
+        }
+        dialog._refresh_cache_table()  # default Item ascending: S-1, S-2
+        dialog._on_cache_header(5)  # Price ascending: S-1, S-2 (same here)
+        dialog._cache_table.setCurrentCell(0, 0)
+        self.assertEqual(dialog._selected_item(), "S-1")
+
+
+class ClearOrderConfirmation(unittest.TestCase):
+    """Clear Order asks first; cancelling leaves the order and cache alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        workdir = pathlib.Path(tempfile.mkdtemp())
+        uline_cache.CACHE_PATH = workdir / "uline_cache.json"
+        uline_order.DRAFT_PATH = workdir / "uline_draft.json"
+
+    def _dialog(self):
+        from tp_deck import uline_dialog as dmod
+
+        dialog = dmod.UlineDialog(parent=None, runner=None,
+                                  settings={"uline_export_dir": "Original"})
+        dialog._lines = [
+            uline_order.OrderLine(item="S-1", name="A", units_per_set=1,
+                                  needed_units=4, sets=4),
+            uline_order.OrderLine(item="S-2", name="B", units_per_set=1,
+                                  needed_units=2, sets=2),
+        ]
+        dialog._refresh_order_table()
+        return dialog
+
+    def test_cancel_leaves_the_order_untouched(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        dialog = self._dialog()
+        original = QMessageBox.question
+        QMessageBox.question = staticmethod(
+            lambda *a, **k: QMessageBox.StandardButton.No
+        )
+        try:
+            dialog._clear_order()
+        finally:
+            QMessageBox.question = original
+        self.assertEqual(len(dialog._lines), 2)
+
+
+class ReLookupChoice(unittest.TestCase):
+    """Re-lookup offers the selected item, the entire cache, or cancel."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        workdir = pathlib.Path(tempfile.mkdtemp())
+        uline_cache.CACHE_PATH = workdir / "uline_cache.json"
+        uline_order.DRAFT_PATH = workdir / "uline_draft.json"
+        self.calls: list = []
+
+    def _dialog(self):
+        from tp_deck import uline_dialog as dmod
+
+        def stub_runner(coro, on_done):
+            coro.close()
+            self.calls.append(on_done)
+
+        dialog = dmod.UlineDialog(parent=None, runner=stub_runner,
+                                  settings={"uline_export_dir": "Original"})
+        dialog._cache = {
+            "S-4307": UlineItem(item="S-4307", name="Widget A", price=12.0,
+                                units_per_set=10, unit="Pack", min_sets=1,
+                                base_unit="Pack", tiers=((1, 12.0),), aliases=(),
+                                url="", in_stock=True, note="", added="",
+                                checked=""),
+        }
+        dialog._refresh_cache_table()
+        return dialog
+
+    def test_prompt_offers_the_item_name_the_cache_and_cancel(self):
+        from tp_deck import uline_dialog as dmod
+
+        dialog = self._dialog()
+        seen: dict = {}
+
+        from PySide6.QtWidgets import QMessageBox
+
+        class FakeBox:
+            Icon = QMessageBox.Icon
+            StandardButton = QMessageBox.StandardButton
+            ButtonRole = QMessageBox.ButtonRole
+
+            def __init__(self, icon, title, text, buttons, parent=None):
+                seen["text"] = text
+                seen["box"] = self
+                self._buttons = [("Cancel", buttons)]
+                self.clicked = None
+
+            def addButton(self, text, role):
+                self._buttons.append((text, role))
+                return text
+
+            def exec(self):
+                return None
+
+            def clickedButton(self):
+                return self.clicked
+
+        original = dmod.QMessageBox
+        dmod.QMessageBox = FakeBox
+        try:
+            choice = dialog._choose_re_lookup("S-4307")
+            self.assertEqual(choice, "")  # dismissing runs nothing
+            self.assertIn("Widget A", seen["text"])
+            labels = [label for label, _role in seen["box"]._buttons]
+            self.assertIn("Re-lookup Widget A", labels)
+            self.assertIn("Re-lookup Entire Cache", labels)
+        finally:
+            dmod.QMessageBox = original
+
+    def test_choose_item_runs_only_the_single_lookup(self):
+        dialog = self._dialog()
+        original = dialog._choose_re_lookup
+        dialog._choose_re_lookup = lambda key: "item"
+        try:
+            dialog._cache_table.setCurrentCell(0, 0)
+            dialog._re_lookup()
+        finally:
+            dialog._choose_re_lookup = original
+        self.assertEqual(len(self.calls), 1)  # the single-item lookup ran
+
+    def test_choose_cache_runs_the_batch_lookup(self):
+        dialog = self._dialog()
+        original = dialog._choose_re_lookup
+        dialog._choose_re_lookup = lambda key: "cache"
+        try:
+            dialog._re_lookup()
+        finally:
+            dialog._choose_re_lookup = original
+        self.assertEqual(len(self.calls), 1)  # the whole-cache lookup ran
+
+    def test_cancel_runs_neither(self):
+        dialog = self._dialog()
+        original = dialog._choose_re_lookup
+        dialog._choose_re_lookup = lambda key: ""
+        try:
+            dialog._cache_table.setCurrentCell(0, 0)
+            dialog._re_lookup()
+        finally:
+            dialog._choose_re_lookup = original
+        self.assertEqual(self.calls, [])
+
+
+class CacheRefreshGuard(unittest.TestCase):
+    """A full refresh dumps the cache; the dialog never writes stale data over
+    the dump, and reloads when the scrape finishes."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        workdir = pathlib.Path(tempfile.mkdtemp())
+        uline_cache.CACHE_PATH = workdir / "uline_cache.json"
+        uline_order.DRAFT_PATH = workdir / "uline_draft.json"
+
+    def _dialog(self):
+        from tp_deck import uline_dialog as dmod
+
+        return dmod.UlineDialog(parent=None, runner=None,
+                                settings={"uline_export_dir": "Original"})
+
+    def test_cache_edit_is_not_written_over_a_dump(self):
+        dialog = self._dialog()
+        dialog._cache = {
+            "S-1": UlineItem(item="S-1", name="A", price=1.0, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 1.0),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked=""),
+        }
+        uline_cache.begin_full_refresh()
+        try:
+            self.assertTrue(dialog._save_cache())  # skipped, not a disk failure
+            self.assertIn("full Uline refresh", dialog._status.text())
+            self.assertFalse(uline_cache.CACHE_PATH.exists())
+        finally:
+            uline_cache.end_full_refresh()
+
+    def test_reload_cache_adopts_the_file_and_keeps_the_order(self):
+        dialog = self._dialog()
+        dialog._lines = [
+            uline_order.OrderLine(item="S-1", name="A", units_per_set=1,
+                                  needed_units=4, sets=4),
+        ]
+        dialog._refresh_order_table()
+        dialog._save_draft()
+        uline_cache.save_cache({
+            "S-1": UlineItem(item="S-1", name="A", price=3.0, units_per_set=1,
+                             unit="Each", min_sets=1, base_unit="Each",
+                             tiers=((1, 3.0),), aliases=(), url="", in_stock=True,
+                             note="", added="", checked=""),
+        })
+        dialog.reload_cache()
+        self.assertEqual(dialog._cache["S-1"].price, 3.0)
+        self.assertEqual(len(dialog._lines), 1)  # the order is untouched
+        self.assertEqual(dialog._lines[0].item, "S-1")
+        self.assertEqual(uline_order.load_draft()[0].needed_units, 4)
+
+
+class UpdatePersistence(unittest.TestCase):
+    """An update snapshots the keep files before the helper runs, and the
+    helper script still protects every one of them."""
+
+    def test_snapshot_copies_the_keep_files_and_skips_browser_data(self):
+        from tp_deck import updater
+
+        root = pathlib.Path(tempfile.mkdtemp())
+        (root / "tp_deck").mkdir()
+        (root / "browser").mkdir()
+        (root / "tp_deck" / "uline_cache.json").write_text('{"S-1": {}}')
+        (root / "tp_deck" / "uline_draft.json").write_text('{"lines": []}')
+        (root / "tp_deck" / "settings.json").write_text('{"a": 1}')
+        (root / "browser" / "settings.json").write_text('{"browser": true}')
+
+        backup = updater.snapshot_keep_files(root)
+        try:
+            self.assertIsNotNone(backup)
+            self.assertEqual((backup / "tp_deck" / "uline_cache.json").read_text(),
+                             '{"S-1": {}}')
+            self.assertEqual((backup / "tp_deck" / "uline_draft.json").read_text(),
+                             '{"lines": []}')
+            self.assertEqual((backup / "tp_deck" / "settings.json").read_text(),
+                             '{"a": 1}')
+            self.assertFalse((backup / "browser" / "settings.json").exists())
+        finally:
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+
+    def test_snapshot_returns_none_when_there_is_nothing_to_keep(self):
+        from tp_deck import updater
+
+        root = pathlib.Path(tempfile.mkdtemp())
+        backup = updater.snapshot_keep_files(root)
+        self.assertIsNone(backup)
+
+    def test_helper_script_protects_the_uline_files(self):
+        from tp_deck import updater
+
+        script = updater._HELPER_PS1
+        for name in ("uline_cache.json", "uline_draft.json", "settings.json"):
+            self.assertIn(f"'{name}'", script)  # in $keepNames
+            self.assertIn(name, script.split("/XF")[1].splitlines()[0])
+        self.assertIn("$Backup", script)  # the snapshot parameter exists
+        self.assertIn("restored from update snapshot", script)
+
+
+class UlineTabCleanup(unittest.TestCase):
+    """Safe shutdown closes leftover Uline tabs and leaves everything else."""
+
+    def _pages(self, urls, closed):
+        def make_page(url):
+            # A factory so each page binds its own url; a loop variable would
+            # leave every closure seeing the last one.
+            class FakePage:
+                def __init__(self):
+                    self.url = url
+
+                async def close(self):
+                    if url in closed:
+                        raise RuntimeError("Target closed")  # already closed
+                    closed.append(url)
+
+            return FakePage()
+
+        return [make_page(url) for url in urls]
+
+    def test_only_uline_tabs_are_closed(self):
+        import asyncio
+        from tp_deck import uline_scraper as scraper
+
+        closed: list[str] = []
+        pages = self._pages([
+            "https://www.uline.com/Product/S-4307",
+            "https://www.ebay.com/itm/123",
+            "https://www.uline.com/Product/S-1",
+        ], closed)
+
+        class FakeContext:
+            def __init__(self):
+                self.pages = pages
+
+        class FakeBrowser:
+            contexts = [FakeContext()]
+
+            async def close(self):
+                pass
+
+        class FakePlaywright:
+            async def stop(self):
+                pass
+
+        async def fake_start():
+            return FakePlaywright()
+
+        async def fake_cdp(_pw, _port):
+            return FakeBrowser()
+
+        import playwright.async_api as api
+        from tp_deck import chrome_launcher
+
+        original = api.async_playwright
+        api.async_playwright = lambda: type("P", (), {"start": staticmethod(fake_start)})()
+        original_cdp = scraper.connect_over_cdp
+        scraper.connect_over_cdp = fake_cdp
+        original_ready = chrome_launcher._debug_port_ready
+        chrome_launcher._debug_port_ready = lambda _port: True
+        try:
+            count = asyncio.run(
+                scraper.close_uline_tabs({"uline_url_pattern": "uline.com",
+                                          "uline_port": 9222})
+            )
+        finally:
+            api.async_playwright = original
+            scraper.connect_over_cdp = original_cdp
+            chrome_launcher._debug_port_ready = original_ready
+        self.assertEqual(count, 2)
+        self.assertEqual(sorted(closed), sorted([
+            "https://www.uline.com/Product/S-4307",
+            "https://www.uline.com/Product/S-1",
+        ]))
+
+    def test_a_missing_debug_port_is_not_an_error(self):
+        import asyncio
+        from tp_deck import chrome_launcher
+        from tp_deck import uline_scraper as scraper
+
+        original = chrome_launcher._debug_port_ready
+        chrome_launcher._debug_port_ready = lambda _port: False
+        try:
+            count = asyncio.run(
+                scraper.close_uline_tabs({"uline_url_pattern": "uline.com",
+                                          "uline_port": 9222})
+            )
+        finally:
+            chrome_launcher._debug_port_ready = original
+        self.assertEqual(count, 0)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,8 @@ param(
   [Parameter(Mandatory = $true)][int]$WaitPid,
   [Parameter(Mandatory = $true)][string]$Source,
   [Parameter(Mandatory = $true)][string]$Dest,
-  [Parameter(Mandatory = $true)][string]$Stage
+  [Parameter(Mandatory = $true)][string]$Stage,
+  [string]$Backup = ''
 )
 $ErrorActionPreference = 'Continue'
 $marker = Join-Path $env:TEMP 'tpdeck-update-last.txt'
@@ -109,10 +110,30 @@ try {
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     Copy-Item -LiteralPath $_.FullName -Destination $out -Force
   }
+
+  # Second safety net: the app snapshotted the keep files before exiting.
+  # Anything the copy step lost is restored from that snapshot, but a file
+  # that survived is never overwritten by the older snapshot.
+  $fromBackup = 0
+  if ($Backup -and (Test-Path -LiteralPath $Backup)) {
+    Get-ChildItem -LiteralPath $Backup -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+      $rel = Rel $Backup $_.FullName
+      if (-not $rel) { return }
+      $out = Join-Path $destRoot $rel
+      if (Test-Path -LiteralPath $out) { return }
+      $dir = Split-Path -Parent $out
+      if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+      Copy-Item -LiteralPath $_.FullName -Destination $out -Force
+      $fromBackup++
+      Note ("restored from update snapshot: " + $rel)
+    }
+  }
+  Note ("keep files restored; from snapshot: " + $fromBackup)
 } catch {
   Note ("copy failed: " + $_.Exception.Message)
 } finally {
   Remove-Item -LiteralPath $keep -Recurse -Force -ErrorAction SilentlyContinue
+  if ($Backup) { Remove-Item -LiteralPath $Backup -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Get-ChildItem -LiteralPath $destRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
@@ -314,28 +335,75 @@ def extract_payload(zip_path: Path, dest: Path) -> Path:
     raise RuntimeError("Update zip did not contain TP-DECK.bat.")
 
 
-def spawn_helper(source: Path, dest: Path, stage: Path) -> None:
+# The files an installed update must never lose. The build zip excludes them,
+# the helper's robocopy excludes them, and the app snapshots them before the
+# helper runs, so an update can only keep them, never wipe them.
+KEEP_FILE_NAMES = (
+    "settings.json",
+    "sku_overrides.json",
+    "sku_location_cache.json",
+    "uline_cache.json",
+    "uline_draft.json",
+)
+
+
+def snapshot_keep_files(root: Path) -> Optional[Path]:
+    """Copy the keep files into a temp folder before the update helper runs.
+
+    The helper restores its own copies first; this snapshot is the second
+    safety net for anything the copy step loses. Returns None when there was
+    nothing to snapshot, so the caller does not pass an empty folder.
+    """
+    backup = Path(tempfile.mkdtemp(prefix="tpdeck-update-backup-"))
+    found = False
+    for dirpath, dirnames, filenames in os.walk(root):
+        # The browser data is large and never part of an update.
+        dirnames[:] = [
+            name for name in dirnames if name.lower() not in {"browser", "chrome-profiles"}
+        ]
+        for name in filenames:
+            if name not in KEEP_FILE_NAMES:
+                continue
+            path = Path(dirpath) / name
+            try:
+                relative = path.relative_to(root)
+                target = backup / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+                found = True
+            except OSError as exc:
+                logger.warning("Update snapshot of %s failed: %s", path, exc)
+    if not found:
+        shutil.rmtree(backup, ignore_errors=True)
+        return None
+    return backup
+
+
+def spawn_helper(source: Path, dest: Path, stage: Path, backup: Optional[Path] = None) -> None:
     """Copy the payload after this process exits, without a visible console."""
     helper = Path(tempfile.gettempdir()) / "tpdeck-update.ps1"
     helper.write_text(_HELPER_PS1, encoding="ascii")
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(helper),
+        "-WaitPid",
+        str(os.getpid()),
+        "-Source",
+        str(source),
+        "-Dest",
+        str(dest),
+        "-Stage",
+        str(stage),
+    ]
+    if backup is not None:
+        command += ["-Backup", str(backup)]
     subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(helper),
-            "-WaitPid",
-            str(os.getpid()),
-            "-Source",
-            str(source),
-            "-Dest",
-            str(dest),
-            "-Stage",
-            str(stage),
-        ],
+        command,
         creationflags=_HELPER_FLAGS,
         cwd=str(helper.parent),
         stdin=subprocess.DEVNULL,
@@ -355,10 +423,15 @@ def download_and_spawn(
     """Download beside the install, in temp, so the copy does not recurse into itself."""
     stage = Path(tempfile.mkdtemp(prefix="tpdeck-update-"))
     zip_path = stage / name
+    # Snapshot the keep files before the helper runs, so even a copy step that
+    # loses them can be undone by the helper's backup restore.
+    backup = snapshot_keep_files(root)
     try:
         download_zip(url, zip_path, on_progress=on_progress, total_hint=total_hint)
         payload = extract_payload(zip_path, stage / "unpack")
-        spawn_helper(payload, root, stage)
+        spawn_helper(payload, root, stage, backup)
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
         raise

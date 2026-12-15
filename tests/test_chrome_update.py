@@ -1,6 +1,11 @@
 """Chrome profile migration, the update pulse, and launch update order."""
 
 import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -186,6 +191,161 @@ class ProfileGuard(unittest.TestCase):
                 self.assertEqual(empty, root / "chrome-profiles" / "profile-missing")
                 self.assertFalse(empty.exists())
                 self.assertFalse((saved / "profile").exists())
+
+
+class UpdateCopyGuard(unittest.TestCase):
+    """The helper runs once the app has exited, so it is exercised against a fake install."""
+
+    # Saved by name anywhere in the install, restored to the same relative path.
+    SAVED = {
+        "tp_deck/settings.json": json.dumps({"theme": "midnight"}),
+        "tp_deck/uline_cache.json": json.dumps({"S-4307": {"name": "Conductive foam"}}),
+        "tp_deck/uline_draft.json": json.dumps([{"item": "H-64B", "qty": 3}]),
+        "tp_deck/nested/settings.json": json.dumps({"window": "quotes"}),
+    }
+
+    def _powershell(self) -> str:
+        found = shutil.which("powershell.exe")
+        if found:
+            return found
+        fallback = (
+            Path(os.environ.get("SystemRoot") or r"C:\WINDOWS")
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
+        return str(fallback) if fallback.is_file() else ""
+
+    def test_saved_files_are_also_skipped_by_the_copy(self):
+        """A saved name missing from /XF would be overwritten before it is restored."""
+        saved = re.search(r"\$keepNames = @\(([^)]*)\)", _HELPER_PS1)
+        skipped = re.search(r"/XF (\S[^\n]*)", _HELPER_PS1)
+        self.assertIsNotNone(saved)
+        self.assertIsNotNone(skipped)
+        names = [piece.strip().strip("'") for piece in saved.group(1).split(",")]
+        excluded = skipped.group(1).split()
+        self.assertTrue(names)
+        self.assertEqual([name for name in names if name not in excluded], [])
+        for name in ("tpdeck.log", "tpdeck.log.1", "tpdeck.log.5"):
+            self.assertIn(name, excluded)
+
+    def test_the_copy_keeps_saved_lookups_and_new_code(self):
+        powershell = self._powershell()
+        if os.name != "nt" or not powershell:
+            self.skipTest("the updater helper needs PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "install"
+            stage = root / "tpdeck-update-sim"
+            payload = stage / "unpack" / "TP-DECK"
+            private_temp = root / "temp"
+            private_temp.mkdir()
+            bat = '@echo off\r\necho relaunched> "%~dp0relaunch-marker.txt"\r\n'
+
+            for rel in ("tp_deck", "python", "browser/profile", "chrome-profiles/profile"):
+                (install / rel).mkdir(parents=True)
+            (install / "TP-DECK.bat").write_text(bat, encoding="utf-8")
+            (install / "main.py").write_text("OLD MAIN", encoding="utf-8")
+            (install / "notes.txt").write_text("mine", encoding="utf-8")
+            (install / "python" / "pythonw.exe").write_bytes(b"old-interpreter")
+            (install / "browser" / "profile" / "Preferences").write_text("profile", encoding="utf-8")
+            (install / "chrome-profiles" / "profile" / "Preferences").write_text(
+                "moved profile", encoding="utf-8"
+            )
+            (install / "tp_deck" / "tpdeck.log").write_text("existing log line\n", encoding="utf-8")
+            for rel, text in self.SAVED.items():
+                target = install / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+
+            for rel in ("tp_deck", "python", "browser/chrome-131.0.6778.85"):
+                (payload / rel).mkdir(parents=True)
+            (payload / "TP-DECK.bat").write_text(bat, encoding="utf-8")
+            (payload / "main.py").write_text("NEW MAIN", encoding="utf-8")
+            (payload / "new_module.py").write_text("added", encoding="utf-8")
+            (payload / "python" / "pythonw.exe").write_bytes(b"new-interpreter")
+            (payload / "browser" / "chrome-131.0.6778.85" / "chrome.exe").write_bytes(b"chrome")
+            (payload / "tp_deck" / "tpdeck.log").write_text("payload log line\n", encoding="utf-8")
+            for rel in self.SAVED:
+                target = payload / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("payload placeholder", encoding="utf-8")
+
+            helper = root / "tpdeck-update.ps1"
+            helper.write_text(_HELPER_PS1, encoding="ascii")
+            # The helper waits for the app to exit. This pid stands in for it and is
+            # already gone, so the wait ends at once and the copy runs now.
+            exited = subprocess.Popen([sys.executable, "-c", "pass"])
+            exited.wait()
+            proc = subprocess.run(
+                [
+                    powershell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(helper),
+                    "-WaitPid",
+                    str(exited.pid),
+                    "-Source",
+                    str(payload),
+                    "-Dest",
+                    str(install),
+                    "-Stage",
+                    str(stage),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                cwd=str(root),
+                env=dict(os.environ, TEMP=str(private_temp), TMP=str(private_temp)),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # The new release lands, including files the install never had.
+            self.assertEqual((install / "main.py").read_text(encoding="utf-8"), "NEW MAIN")
+            self.assertEqual((install / "new_module.py").read_text(encoding="utf-8"), "added")
+            self.assertEqual(
+                (install / "python" / "pythonw.exe").read_bytes(), b"new-interpreter"
+            )
+            # Nothing outside the payload is deleted, and no browser folder is written into.
+            self.assertEqual((install / "notes.txt").read_text(encoding="utf-8"), "mine")
+            self.assertFalse((install / "browser" / "chrome-131.0.6778.85").exists())
+            self.assertEqual(
+                (install / "browser" / "profile" / "Preferences").read_text(encoding="utf-8"),
+                "profile",
+            )
+            self.assertEqual(
+                (install / "chrome-profiles" / "profile" / "Preferences").read_text(
+                    encoding="utf-8"
+                ),
+                "moved profile",
+            )
+            # Uline lookups, the draft, settings and the log keep the installed copy.
+            for rel, text in self.SAVED.items():
+                self.assertEqual((install / rel).read_text(encoding="utf-8"), text)
+            log = (install / "tp_deck" / "tpdeck.log").read_text(encoding="utf-8")
+            self.assertIn("existing log line", log)
+            self.assertNotIn("payload log line", log)
+            self.assertIn("Update copy finished with robocopy code", log)
+
+            # The staged download is cleaned up and the app is started again.
+            self.assertFalse(stage.exists())
+            for _ in range(40):
+                if (install / "relaunch-marker.txt").is_file():
+                    break
+                time.sleep(0.25)
+            self.assertEqual(
+                (install / "relaunch-marker.txt").read_text(encoding="utf-8").strip(),
+                "relaunched",
+            )
+            note = private_temp / "tpdeck-update-last.txt"
+            self.assertTrue(note.is_file())
+            note_text = note.read_text(encoding="utf-8")
+            self.assertIn("relaunched", note_text)
+            self.assertIn("robocopy code", note_text)
 
 
 class ChromeInstall(unittest.TestCase):

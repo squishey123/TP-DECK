@@ -764,3 +764,57 @@ async def lookup_item(key: str, settings: dict[str, Any]) -> UlineItem:
             await playwright.stop()
         except Exception as exc:
             logger.debug("Uline playwright stop failed: %s", exc)
+
+
+async def close_uline_tabs(settings: dict[str, Any]) -> int:
+    """Close any Uline tabs still open in the TP DECK browser.
+
+    Shutdown cleanup: the order builder leaves its Uline tab open for the
+    operator, so a safe shutdown closes the tabs that match the Uline URL
+    pattern and leaves every other tab alone. A browser that is not running,
+    or a tab that was already closed, is handled quietly. Returns the number
+    of tabs closed.
+    """
+    from playwright.async_api import async_playwright
+
+    from tp_deck.chrome_launcher import _debug_port_ready
+
+    pattern = str(settings.get("uline_url_pattern", "uline.com"))
+    port = int(settings.get("uline_port", settings.get("ebay_port", 9222)))
+    if not _debug_port_ready(port):
+        logger.info("No Chromium debug port is open; Uline tab cleanup skipped")
+        return 0
+
+    playwright = await async_playwright().start()
+    browser = None
+    closed = 0
+    try:
+        browser = await connect_over_cdp(playwright, port)
+        for context in browser.contexts:
+            for page in list(context.pages):
+                url = page.url or ""
+                if url.startswith("chrome://") or url.startswith("devtools://"):
+                    continue
+                if pattern and pattern.lower() not in url.lower():
+                    continue
+                try:
+                    await page.close()
+                except Exception as exc:
+                    # A tab that was already closed is not a shutdown error.
+                    logger.info("Could not close Uline tab %s: %s", url, exc)
+                else:
+                    closed += 1
+                    logger.info("Closed Uline tab %s", url)
+    finally:
+        # Disconnect only: the browser itself stays open here, and Safe
+        # Shutdown closes it afterwards through shutdown_workday.
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception as exc:
+                logger.debug("Uline tab cleanup disconnect failed: %s", exc)
+        try:
+            await playwright.stop()
+        except Exception as exc:
+            logger.debug("Uline tab cleanup playwright stop failed: %s", exc)
+    return closed

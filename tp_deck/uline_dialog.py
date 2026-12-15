@@ -35,6 +35,7 @@ from tp_deck.uline_cache import (
     UlineItem,
     add_alias,
     edit_item,
+    full_refresh_in_progress,
     is_item_shape,
     load_cache,
     normalize_item,
@@ -83,10 +84,13 @@ CACHE_COLUMNS = (
     "Units / Set",
     "Min Packs",
     "Price",
-    "In Stock",
     "Aliases",
     "Checked",
 )
+# "In Stock" was removed from the table: the stock flag still lives on the
+# cached item and still shows in the add status, but the column was not
+# useful to the operator. The layout adjusts because every column index is
+# taken from these names.
 COL_NEEDED = ORDER_COLUMNS.index("Needed Units")
 COL_SETS = ORDER_COLUMNS.index("Sets To Buy")
 COL_PRICE = ORDER_COLUMNS.index("Price / Unit")
@@ -98,6 +102,28 @@ COLUMN_TIPS = {
 }
 MODE_UNITS = "Units needed"
 MODE_SETS = "Sets (packs)"
+
+# A full re-lookup reads this many items per parallel batch, so a large
+# cache does not open hundreds of tabs at once.
+_RELOOKUP_CHUNK = 25
+
+
+def _sort_key(text: str, numeric: bool = False) -> tuple:
+    """Display-sort key: blanks last in both directions, then the value.
+
+    Text is compared case-folded, numbers as floats, and ISO dates as text
+    (which sorts chronologically). The blank flag leads so an empty cell
+    stays at the bottom whether the column sorts up or down.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return (1, 0.0 if numeric else "")
+    if numeric:
+        try:
+            return (0, float(cleaned.replace("$", "").replace(",", "")))
+        except ValueError:
+            return (1, 0.0)
+    return (0, cleaned.casefold())
 
 
 # Alias needs a short saved name, not just the word "Alias". Name needs a
@@ -256,6 +282,15 @@ class UlineDialog(QDialog):
         self._pending_alias = ""
         self._lazy_keys: list[str] = []
         self._updating = False
+        # Display-only sort state per tab. The row maps translate a visible
+        # row back to the underlying line or cache key, so sorting never
+        # touches the order, the quantities, or the cache itself.
+        self._order_sort: Optional[int] = None
+        self._order_desc = False
+        self._cache_sort: Optional[int] = 0  # Item ascending, as before
+        self._cache_desc = False
+        self._order_rows: list[int] = []
+        self._cache_rows: list[str] = []
         # The task the runner started (a lookup, a PDF print), kept so closeEvent
         # can cancel it, and _closing so a late result is dropped on the floor.
         self._task: Optional[Any] = None
@@ -336,6 +371,9 @@ class UlineDialog(QDialog):
         self._order_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
         self._order_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._order_table.verticalHeader().setVisible(False)
+        # Header clicks drive the display sort; the built-in QTableWidget
+        # sort stays off because it would order numbers as text.
+        self._order_table.horizontalHeader().sectionClicked.connect(self._on_order_header)
         header = self._order_table.horizontalHeader()
         _size_columns(
             header,
@@ -369,10 +407,84 @@ class UlineDialog(QDialog):
         layout.addLayout(row)
         return widget
 
+    # ------------------------------------------------------------------ order tab
+
+    def _on_order_header(self, column: int) -> None:
+        """Click sorts by the column; clicking it again reverses the direction."""
+        if self._order_sort == column:
+            self._order_desc = not self._order_desc
+        else:
+            self._order_sort = column
+            self._order_desc = False
+        self._apply_sort_indicator(
+            self._order_table, self._order_sort, self._order_desc
+        )
+        self._refresh_order_table()
+
+    def _on_cache_header(self, column: int) -> None:
+        if self._cache_sort == column:
+            self._cache_desc = not self._cache_desc
+        else:
+            self._cache_sort = column
+            self._cache_desc = False
+        self._apply_sort_indicator(
+            self._cache_table, self._cache_sort, self._cache_desc
+        )
+        self._refresh_cache_table()
+
+    @staticmethod
+    def _apply_sort_indicator(
+        table: QTableWidget, column: Optional[int], desc: bool
+    ) -> None:
+        """Show the arrow on the sorted column; -1 clears every arrow."""
+        header = table.horizontalHeader()
+        if column is None:
+            header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            return
+        header.setSortIndicator(
+            column,
+            Qt.SortOrder.DescendingOrder if desc else Qt.SortOrder.AscendingOrder,
+        )
+
+    def _order_sort_value(self, column: int, line: OrderLine) -> tuple:
+        """The display key for one order line in the sorted column."""
+        if column == COL_NEEDED:
+            return _sort_key(str(line.needed_units), numeric=True)
+        if column == COL_SETS:
+            return _sort_key(str(line.sets), numeric=True)
+        if column == 4:
+            return _sort_key(str(line.units_per_set), numeric=True)
+        if column == COL_PRICE:
+            return _sort_key(f"{line.price_at(max(1, line.sets)):.4f}", numeric=True)
+        if column == 8:
+            return _sort_key(f"{line.total():.4f}", numeric=True)
+        if column == 0:
+            return _sort_key(line.item)
+        if column == 1:
+            return _sort_key(line.alias)
+        if column == 2:
+            return _sort_key(line.name)
+        return _sort_key(line.unit)
+
     def _refresh_order_table(self) -> None:
         self._updating = True
-        self._order_table.setRowCount(len(self._lines))
-        for row, line in enumerate(self._lines):
+        order = list(range(len(self._lines)))
+        if self._order_sort is not None:
+            # Blanks stay at the bottom in both directions, so the non-blank
+            # rows are sorted and the blank rows are appended.
+            keyed = [
+                (i, self._order_sort_value(self._order_sort, self._lines[i]))
+                for i in order
+            ]
+            keys = dict(keyed)
+            filled = [i for i, key in keyed if key[0] == 0]
+            blank = [i for i, key in keyed if key[0] == 1]
+            filled.sort(key=lambda i: keys[i], reverse=self._order_desc)
+            order = filled + blank
+        self._order_rows = order
+        self._order_table.setRowCount(len(order))
+        for row, index in enumerate(order):
+            line = self._lines[index]
             cells = (
                 line.item,
                 line.alias,
@@ -388,6 +500,9 @@ class UlineDialog(QDialog):
                 item = QTableWidgetItem(text)
                 if col in EDITABLE_COLUMNS:
                     item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                    # The visible row maps back to the line it shows, so an
+                    # edit lands on the right line whatever the sort order.
+                    item.setData(Qt.ItemDataRole.UserRole, index)
                 self._order_table.setItem(row, col, item)
         self._updating = False
         sets = order_sets(self._lines)
@@ -396,9 +511,9 @@ class UlineDialog(QDialog):
         )
 
     def _on_order_changed(self, cell) -> None:
-        if self._updating or cell.row() >= len(self._lines):
+        if self._updating or cell.row() >= len(self._order_rows):
             return
-        line = self._lines[cell.row()]
+        line = self._lines[self._order_rows[cell.row()]]
         column = cell.column()
         if column == COL_PRICE:
             value = _float_text(cell.text())
@@ -433,7 +548,17 @@ class UlineDialog(QDialog):
             self._show_disk_failure()
 
     def _selected_rows(self) -> list[int]:
-        return sorted({i.row() for i in self._order_table.selectedItems()}, reverse=True)
+        """Selected visible rows, mapped back to underlying line indexes.
+
+        The map is the sort order, so removing rows works whatever column
+        the table is sorted by. Returned in reverse so popping stays valid.
+        """
+        rows = sorted({i.row() for i in self._order_table.selectedItems()}, reverse=True)
+        return [
+            self._order_rows[row]
+            for row in rows
+            if 0 <= row < len(self._order_rows)
+        ]
 
     def _remove_selected(self) -> None:
         rows = self._selected_rows()
@@ -449,6 +574,24 @@ class UlineDialog(QDialog):
             self._show_disk_failure()
 
     def _clear_order(self) -> None:
+        """Clear the order, but only after the operator confirms it.
+
+        Losing an order that is being built cannot be undone, so the dialog
+        comes first. Cancelling leaves the order and the cache untouched.
+        """
+        if not self._lines:
+            self._set_status("Order is already empty")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Uline",
+            f"Clear the active order ({len(self._lines)} item(s))?\n\n"
+            "This cannot be undone. The cached items are not affected.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         self._lines = []
         saved = self._save_draft()
         self._refresh_order_table()
@@ -882,6 +1025,7 @@ class UlineDialog(QDialog):
         self._cache_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._cache_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._cache_table.verticalHeader().setVisible(False)
+        self._cache_table.horizontalHeader().sectionClicked.connect(self._on_cache_header)
         header = self._cache_table.horizontalHeader()
         alias_column = CACHE_COLUMNS.index("Aliases")
         name_column = CACHE_COLUMNS.index("Name")
@@ -914,10 +1058,41 @@ class UlineDialog(QDialog):
         layout.addLayout(row)
         return widget
 
+    def _cache_sort_value(self, column: int, item: UlineItem) -> tuple:
+        """The display key for one cached item in the sorted column."""
+        if column == 3:
+            return _sort_key(str(item.units_per_set), numeric=True)
+        if column == 4:
+            return _sort_key(str(max(1, item.min_sets)), numeric=True)
+        if column == 5:
+            return _sort_key(f"{item.price:.4f}", numeric=True)
+        if column == 0:
+            return _sort_key(item.item)
+        if column == 1:
+            return _sort_key(item.name)
+        if column == 2:
+            return _sort_key(item.unit)
+        if column == 6:
+            return _sort_key(", ".join(item.aliases))
+        # Checked is an ISO date, so text order is chronological order.
+        return _sort_key(item.checked)
+
     def _refresh_cache_table(self) -> None:
-        rows = sorted(self._cache.values(), key=lambda item: item.item)
-        self._cache_table.setRowCount(len(rows))
-        for row, item in enumerate(rows):
+        keys = list(self._cache)
+        if self._cache_sort is not None:
+            keyed = [(key, self._cache_sort_value(self._cache_sort, self._cache[key]))
+                     for key in keys]
+            values = dict(keyed)
+            filled = [key for key, value in keyed if value[0] == 0]
+            blank = [key for key, value in keyed if value[0] == 1]
+            filled.sort(key=lambda key: values[key], reverse=self._cache_desc)
+            keys = filled + blank
+        self._cache_rows = keys
+        self._cache_table.setRowCount(len(keys))
+        for row, key in enumerate(keys):
+            item = self._cache[key]
+            # The "In Stock" column was removed from the table; the flag
+            # itself stays on the item and in the saved cache.
             values = (
                 item.item,
                 item.name,
@@ -925,7 +1100,6 @@ class UlineDialog(QDialog):
                 str(item.units_per_set),
                 str(max(1, item.min_sets)),
                 f"{item.price:.2f}",
-                "Yes" if item.in_stock else "No",
                 ", ".join(item.aliases),
                 item.checked,
             )
@@ -933,12 +1107,12 @@ class UlineDialog(QDialog):
                 self._cache_table.setItem(row, col, QTableWidgetItem(text))
 
     def _selected_item(self) -> str:
+        """The cache key of the selected row, mapped through the sort order."""
         row = self._cache_table.currentRow()
-        if row < 0:
+        if row < 0 or row >= len(self._cache_rows):
             self._set_error("Select a cached item first")
             return ""
-        cell = self._cache_table.item(row, 0)
-        return cell.text() if cell else ""
+        return self._cache_rows[row]
 
     def _add_alias(self) -> None:
         key = self._selected_item()
@@ -1004,17 +1178,132 @@ class UlineDialog(QDialog):
         self._show_disk_failure()
 
     def _re_lookup(self) -> None:
-        key = self._selected_item()
-        if not key:
-            return
+        """Offer the choice: re-lookup the selected item, the whole cache, or cancel.
+
+        Nothing runs until the operator picks one, and dismissing the prompt
+        leaves both operations alone. A single-item re-lookup needs exactly
+        one selected row, so the prompt says so when nothing is selected.
+        """
         if self._busy or self._runner is None:
             self._set_error("Lookup is not available right now")
             return
+        row = self._cache_table.currentRow()
+        key = (
+            self._cache_rows[row]
+            if 0 <= row < len(self._cache_rows)
+            else None
+        )
+        choice = self._choose_re_lookup(key)
+        if choice == "cache":
+            self._re_lookup_cache()
+        elif choice == "item" and key:
+            self._re_lookup_item(key)
+        # Cancel or the window was dismissed: neither operation runs.
+
+    def _choose_re_lookup(self, key: Optional[str]) -> str:
+        """Show the re-lookup prompt. Returns "item", "cache", or "" for cancel."""
+        if key:
+            item = self._cache.get(key)
+            label = (item.name or key) if item else key
+            text = (
+                f"Re-lookup {label} ({key}) from Uline,\n"
+                "or re-lookup every item in the cache.\n\n"
+                "Choose Cancel to keep things as they are."
+            )
+        else:
+            text = (
+                "Select exactly one item in the Cached Items tab to re-lookup\n"
+                "a single item.\n\n"
+                "You can still re-lookup the entire cache,\n"
+                "or choose Cancel."
+            )
+        box = QMessageBox(
+            QMessageBox.Icon.Question,
+            "Uline",
+            text,
+            QMessageBox.StandardButton.Cancel,
+            self,
+        )
+        item_button = None
+        if key:
+            item_button = box.addButton(
+                f"Re-lookup {label}", QMessageBox.ButtonRole.AcceptRole
+            )
+        cache_button = box.addButton(
+            "Re-lookup Entire Cache", QMessageBox.ButtonRole.AcceptRole
+        )
+        box.exec()
+        clicked = box.clickedButton()
+        if item_button is not None and clicked is item_button:
+            return "item"
+        if clicked is cache_button:
+            return "cache"
+        return ""
+
+    def _re_lookup_item(self, key: str) -> None:
+        """Re-check one cached item on Uline (the previous Re-Lookup action)."""
         self._busy = True
         self._add_btn.setEnabled(False)
         self._settings = load_settings()
         self._set_status(f"Re-checking {key} on Uline…")
         self._task = self._runner(lookup_item(key, self._settings), self._on_re_lookup)
+
+    async def _fetch_cache_batch(self, keys: list[str], settings: dict[str, Any]):
+        """Re-lookup every cached key in chunks, so a large cache does not
+        open hundreds of tabs at once."""
+        results = []
+        for start in range(0, len(keys), _RELOOKUP_CHUNK):
+            chunk = keys[start:start + _RELOOKUP_CHUNK]
+            results.extend(await lookup_items_parallel(chunk, settings))
+        return results
+
+    def _re_lookup_cache(self) -> None:
+        """Re-check every item in the cache, in parallel batches."""
+        keys = list(self._cache)
+        if not keys:
+            self._set_status("The cache is empty — nothing to re-lookup")
+            return
+        self._busy = True
+        self._add_btn.setEnabled(False)
+        self._settings = load_settings()
+        self._set_status(
+            f"Re-looking up {len(keys)} cached item(s) on Uline…"
+        )
+        self._task = self._runner(
+            self._fetch_cache_batch(keys, self._settings), self._on_re_lookup_cache
+        )
+
+    def _on_re_lookup_cache(self, ok: bool, results, err: str) -> None:
+        if self._closing:
+            return
+        self._busy = False
+        self._add_btn.setEnabled(True)
+        if not ok:
+            self._set_error(f"Cache re-lookup failed: {err}")
+            return
+        refreshed = 0
+        failed: list[str] = []
+        for key, item, note in results:
+            if item is None:
+                # The previous entry stays in the cache, so one bad page is
+                # not a lost item.
+                failed.append(f"{key}: {note}")
+                continue
+            put_item(self._cache, item)
+            refreshed += 1
+        self._save_cache()
+        self._refresh_cache_table()
+        self._sync_lines()
+        if failed:
+            self._set_error(
+                "Cache re-lookup: " + "; ".join(failed)
+                + f" — {refreshed} item(s) refreshed, the rest kept their previous data."
+            )
+        else:
+            self._set_status(
+                f"Cache re-lookup: {refreshed} item(s) refreshed from Uline"
+            )
+        self._show_disk_failure()
 
     def _on_re_lookup(self, ok: bool, item, err: str) -> None:
         if self._closing:
@@ -1066,7 +1355,16 @@ class UlineDialog(QDialog):
         The message is recorded in `_disk_failure`; the caller decides what
         stays on screen, so a status write in the same action does not wipe the
         red label. `save_cache` itself shows nothing.
+
+        While a full Uline refresh has dumped the cache, the in-memory copy
+        may be stale, so the write is skipped instead of putting old data
+        back over the dump. The refresh reloads the dialog when it finishes.
         """
+        if full_refresh_in_progress():
+            self._set_status(
+                "Cache edit not saved — a full Uline refresh is in progress"
+            )
+            return True
         try:
             write_cache(self._cache)
         except OSError as exc:
@@ -1074,6 +1372,20 @@ class UlineDialog(QDialog):
             logger.error("Uline cache write failed: %s", exc)
             return False
         return True
+
+    def reload_cache(self) -> None:
+        """Adopt the cache a full Uline refresh wrote, without touching the order.
+
+        The active order, its quantities, and the draft file are left alone;
+        only the Cached Items view is replaced with what the scrape saved.
+        """
+        if self._closing:
+            return
+        self._cache = load_cache()
+        self._refresh_cache_table()
+        self._set_status(
+            "Uline cache reloaded after the full refresh — the order is unchanged"
+        )
 
     def _save_draft(self) -> bool:
         """Write the draft. True on success, False on a disk failure. See `_save_cache`."""

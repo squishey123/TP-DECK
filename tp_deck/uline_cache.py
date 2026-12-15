@@ -14,6 +14,45 @@ from typing import Any, Iterable, Optional
 logger = logging.getLogger("tpdeck")
 
 CACHE_PATH = Path(__file__).resolve().parent / "uline_cache.json"
+
+# True while a full Uline re-scrape has dumped the cache file. The dialog
+# checks it so a stale in-memory cache is never written back over the dump,
+# and the controller clears it when the scrape finishes or is cancelled.
+_refreshing = False
+
+
+def full_refresh_in_progress() -> bool:
+    """True between the cache dump and the end of the full re-scrape."""
+    return _refreshing
+
+
+def begin_full_refresh() -> None:
+    """Mark the start of a full Uline re-scrape."""
+    global _refreshing
+    _refreshing = True
+
+
+def end_full_refresh() -> None:
+    """Mark the end of a full Uline re-scrape, however it finished."""
+    global _refreshing
+    _refreshing = False
+
+
+def dump_cache() -> None:
+    """Empty the cache file immediately, before a full re-scrape rebuilds it.
+
+    The refresh must not lean on the old contents, so the file is dropped
+    first. The caller keeps the old entries in memory and writes them back
+    for any item the scrape could not read, so a failed or cancelled
+    refresh restores the previous cache instead of losing it.
+    """
+    try:
+        CACHE_PATH.write_text("{}\n", encoding="utf-8")
+    except OSError as exc:
+        logger.error("Failed to dump the Uline cache: %s", exc)
+        raise
+
+
 _WSPACE = re.compile(r"\s+")
 # An item number is a one to three letter prefix, a dash, one to six digits, and
 # an optional tail. A tail glued to the digits is letters only (H-64B, H-1150A);

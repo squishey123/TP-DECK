@@ -39,7 +39,17 @@ from tp_deck.settings_dialog import SettingsDialog
 from tp_deck.settings_manager import load_settings
 from tp_deck.theme import apply_theme
 from tp_deck.tools_menu import popup_tools_menu
+from tp_deck.uline_cache import (
+    begin_full_refresh,
+    dump_cache,
+    end_full_refresh,
+    load_cache,
+    normalize_item,
+    put_item,
+    save_cache,
+)
 from tp_deck.uline_dialog import UlineDialog
+from tp_deck.uline_scraper import close_uline_tabs, lookup_items_parallel
 from tp_deck.updater import (
     asset_size,
     describe_release,
@@ -58,6 +68,9 @@ LOG_PATH = Path(__file__).resolve().parent / "tpdeck.log"
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUP_COUNT = 5
 DETAIL_CLOSE_SECONDS = 30
+# A full Uline re-scrape reads this many items per parallel batch, so a
+# large cache does not open hundreds of tabs at once.
+ULINE_REFRESH_CHUNK = 25
 
 
 def _detach_windows_console() -> None:
@@ -144,6 +157,14 @@ class AutomationController:
         self._shutdown_task: Optional[asyncio.Task] = None
         self._shutdown_abort = False
         self._side_tasks: list[asyncio.Task] = []
+        # Full Uline cache refresh (the lamp's second click while Refresh Now
+        # is active) and the open builder it reloads when it finishes.
+        self._uline_refresh: Optional[asyncio.Task] = None
+        self._uline_dialog: Optional[UlineDialog] = None
+
+    def set_uline_dialog(self, dialog: Optional[UlineDialog]) -> None:
+        """Track the open Uline builder so a full cache refresh can reload it."""
+        self._uline_dialog = dialog
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -198,6 +219,122 @@ class AutomationController:
         self._manual_task.add_done_callback(self._on_manual_done)
         logging.getLogger("tpdeck").info("Urgent sync started")
         return True
+
+    def start_uline_full_refresh(self) -> bool:
+        """Dump the Uline item cache and re-scrape every item, from the lamp's
+        second click while Refresh Now mode is active.
+
+        The active order is never touched: only the cache file is dumped and
+        rebuilt. A refresh already running makes extra clicks a no-op, and a
+        cancelled or failed scrape restores the previous cache instead of
+        losing it.
+        """
+        logger = logging.getLogger("tpdeck")
+        if self._dashboard.input_blocked():
+            return False
+        if self._uline_refresh is not None and not self._uline_refresh.done():
+            logger.info("Uline full refresh already running; click ignored")
+            return False
+        cache = load_cache()
+        if not cache:
+            self._dashboard.set_status("Uline cache is empty — nothing to refresh")
+            return False
+        old = dict(cache)
+        keys = list(old)
+        try:
+            dump_cache()
+        except OSError as exc:
+            self._dashboard.set_status(f"Error — could not dump the Uline cache: {exc}")
+            return False
+        begin_full_refresh()
+        self._dashboard.set_status(
+            f"Uline cache dumped — full refresh of {len(keys)} item(s) in progress"
+        )
+        logger.info("Uline cache dumped; full refresh of %d item(s) started", len(keys))
+        self._uline_refresh = asyncio.create_task(
+            self._run_uline_full_refresh(keys, old),
+            name="tpdeck-uline-full-refresh",
+        )
+        self.register_side_task(self._uline_refresh)
+        self._uline_refresh.add_done_callback(lambda _task: end_full_refresh())
+        return True
+
+    async def _run_uline_full_refresh(
+        self, keys: list[str], old: dict
+    ) -> None:
+        """Re-scrape every cached Uline item and rebuild the cache file.
+
+        Items that read back fresh replace their old entry; items that fail
+        keep the previous entry, so a bad network is not a lost cache. The
+        order draft is never written here.
+        """
+        logger = logging.getLogger("tpdeck")
+        settings = load_settings()
+        refreshed = 0
+        failed: list[str] = []
+        new_cache: dict = {}
+        refreshed_keys: set[str] = set()
+        try:
+            for start in range(0, len(keys), ULINE_REFRESH_CHUNK):
+                chunk = keys[start:start + ULINE_REFRESH_CHUNK]
+                results = await lookup_items_parallel(chunk, settings)
+                for key, item, note in results:
+                    if item is None:
+                        failed.append(f"{key}: {note}")
+                        continue
+                    put_item(new_cache, item)
+                    refreshed_keys.add(normalize_item(item.item))
+                    refreshed += 1
+        except asyncio.CancelledError:
+            logger.info("Uline full refresh cancelled; the previous cache is restored")
+            self._restore_cache_after_failure(old)
+            self._dashboard.set_status(
+                "Uline full refresh cancelled — the previous cache was restored"
+            )
+            raise
+        except Exception as exc:
+            logger.exception("Uline full refresh failed")
+            self._restore_cache_after_failure(old)
+            self._dashboard.set_status(
+                f"Uline full refresh failed — the previous cache was restored: {exc}"
+            )
+            return
+        # Keys the scrape could not read keep their previous entry.
+        for key, entry in old.items():
+            if key not in refreshed_keys and key not in new_cache:
+                new_cache[key] = entry
+        try:
+            save_cache(new_cache)
+        except OSError as exc:
+            self._restore_cache_after_failure(old)
+            self._dashboard.set_status(
+                f"Error — could not save the refreshed Uline cache: {exc}"
+            )
+            return
+        dialog = self._uline_dialog
+        if dialog is not None:
+            try:
+                dialog.reload_cache()
+            except Exception as exc:
+                logger.debug("Uline dialog reload after refresh failed: %s", exc)
+        message = (
+            f"Uline full refresh complete — {refreshed} of {len(keys)} item(s) refreshed"
+        )
+        if failed:
+            message += f", {len(failed)} kept from the previous cache"
+        self._dashboard.set_status(message)
+        logger.info(
+            "Uline full refresh done: %d refreshed, %d kept", refreshed, len(failed)
+        )
+
+    def _restore_cache_after_failure(self, old: dict) -> None:
+        """Put the pre-refresh cache back after a cancelled or failed scrape."""
+        try:
+            save_cache(old)
+        except OSError as exc:
+            logging.getLogger("tpdeck").error(
+                "Could not restore the Uline cache after a failed refresh: %s", exc
+            )
 
     def start_sister_lookup(
         self,
@@ -787,6 +924,19 @@ class AutomationController:
                 return
             self._cancel_detail_close()
             self._dashboard.set_active(True)
+            # The order builder leaves its Uline tab open for the operator,
+            # so Safe Shutdown closes any Uline tabs that are still around.
+            # A tab that was already closed is not a shutdown error, and a
+            # failure here must not stop the rest of the shutdown.
+            self._dashboard.set_status("Closing Uline tabs")
+            try:
+                closed = await close_uline_tabs(load_settings())
+                if closed:
+                    logger.info("Closed %d Uline tab(s) on shutdown", closed)
+            except Exception as exc:
+                logger.warning("Uline tab cleanup failed: %s", exc)
+            if self._shutdown_abort:
+                return
             self._dashboard.set_status("Closing order tabs")
             async with self._lock:
                 await shutdown_workday(load_settings())
@@ -1241,6 +1391,7 @@ def main() -> int:
     )
     controller = AutomationController(dashboard)
     dashboard._on_urgent_sync = controller.start_urgent
+    dashboard._on_uline_full_refresh = controller.start_uline_full_refresh
     controller.bind_loop(loop)
 
     try:
@@ -1312,7 +1463,13 @@ def _open_uline(dashboard: Dashboard, holder: dict, controller: "AutomationContr
     )
     dialog.setModal(False)
     holder["dialog"] = dialog
-    dialog.finished.connect(lambda _code: holder.__setitem__("dialog", None))
+    controller.set_uline_dialog(dialog)
+
+    def _unbind_dialog(_code: int) -> None:
+        holder.__setitem__("dialog", None)
+        controller.set_uline_dialog(None)
+
+    dialog.finished.connect(_unbind_dialog)
     dialog.show()
     dialog.raise_()
     dialog.activateWindow()

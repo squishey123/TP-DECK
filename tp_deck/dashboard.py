@@ -923,6 +923,7 @@ class Dashboard(QMainWindow):
         on_shutdown: Optional[Callable[[], None]] = None,
         on_arm_shutdown: Optional[Callable[[], None]] = None,
         on_urgent_sync: Optional[Callable[[], None]] = None,
+        on_uline_full_refresh: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -936,6 +937,7 @@ class Dashboard(QMainWindow):
         self._on_shutdown = on_shutdown
         self._on_arm_shutdown = on_arm_shutdown
         self._on_urgent_sync = on_urgent_sync
+        self._on_uline_full_refresh = on_uline_full_refresh
         self._persist_enabled = False
         self._results: Optional[ResultsWindow] = None
         self._failures: Optional[ResultsWindow] = None
@@ -1266,8 +1268,15 @@ class Dashboard(QMainWindow):
         self._light.set_state(state)
 
     def _handle_urgent(self) -> None:
-        """Hidden lamp click. Ignored while a job or an update warning is up."""
+        """Hidden lamp click. The first click forces a refresh; a second click
+        while the Refresh Now mode is active dumps the Uline item cache and
+        starts a full re-scrape of it, without touching the active order.
+        Otherwise ignored while a job or an update warning is up."""
         self.mark_touched()
+        if self._urgent:
+            if self._on_uline_full_refresh:
+                self._on_uline_full_refresh()
+            return
         if self._active or self.input_blocked():
             return
         if self._on_urgent_sync:
