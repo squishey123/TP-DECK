@@ -7,10 +7,16 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
+# locators.json ships with the app and is replaced by updates, so it stays
+# beside the package. settings.json is persistent user data: resolve it
+# through the user-data layer (legacy fallback included) so this module and
+# settings_manager can never drift onto different files. See tp_deck/user_data.py.
 LOCATORS_PATH = Path(__file__).resolve().parent / "locators.json"
-SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
+SETTINGS_PATH = user_data_path("settings.json")
 
 DEFAULTS: dict[str, str] = {
     "ebay_order_id": "[id$=\"__order-info\"] .order-details",

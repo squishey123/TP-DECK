@@ -7,9 +7,13 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
-SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
+# Persistent user data lives outside the install directory so updates cannot
+# wipe it; see tp_deck/user_data.py for the legacy fallback and migration.
+SETTINGS_PATH = user_data_path("settings.json")
 
 DEFAULTS: dict[str, Any] = {
     "mode": "single",

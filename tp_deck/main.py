@@ -1332,6 +1332,21 @@ def main() -> int:
         LOG_BACKUP_COUNT,
     )
 
+    # Persistent user data (settings, Sister SKU map, caches) lives outside
+    # the install directory since v0.4.4. Copy any legacy in-package files
+    # out once, then re-point the modules so this session's writes land in
+    # the new location. A failure here must never stop the app: the legacy
+    # fallback in user_data.user_data_path keeps everything working.
+    try:
+        from tp_deck import user_data
+
+        user_data.ensure_user_data_dir()
+        migrated = user_data.migrate_legacy_user_data()
+        if any(migrated.values()):
+            user_data.rebind_module_paths(migrated)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.error("User-data migration failed; using existing locations: %s", exc)
+
     app = QApplication(sys.argv)
     app.setApplicationName("TP DECK")
     # Push the saved theme (Settings ▸ Appearance) onto every window before any

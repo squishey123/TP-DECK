@@ -8,9 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
-OVERRIDES_PATH = Path(__file__).resolve().parent / "sku_overrides.json"
+# The Sister SKU cache lives outside the install directory so application
+# updates cannot wipe it; see tp_deck/user_data.py.
+OVERRIDES_PATH = user_data_path("sku_overrides.json")
 
 
 @dataclass(frozen=True)

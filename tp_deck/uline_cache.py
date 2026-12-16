@@ -11,9 +11,13 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
-CACHE_PATH = Path(__file__).resolve().parent / "uline_cache.json"
+# Persistent user data lives outside the install directory so updates cannot
+# wipe it; see tp_deck/user_data.py for the legacy fallback and migration.
+CACHE_PATH = user_data_path("uline_cache.json")
 
 # True while a full Uline re-scrape has dumped the cache file. The dialog
 # checks it so a stale in-memory cache is never written back over the dump,

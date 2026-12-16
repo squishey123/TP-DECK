@@ -1,8 +1,9 @@
 """Uline order lines, quantity math, CSV archive, and PDF export.
 
-The draft order lives in tp_deck/uline_draft.json so building an order
-survives closing the tool. Exports go to the folder set in Settings, which
-defaults to "Uline Exports" beside TP-DECK.bat. PDF is printed by the same
+The draft order lives in the persistent user-data directory (see
+tp_deck/user_data.py) so building an order survives closing the tool.
+Exports go to the folder set in Settings, which defaults to "Uline
+Exports" beside TP-DECK.bat. PDF is printed by the same
 debug Chromium TP DECK attaches to, so no extra packages are needed.
 """
 
@@ -23,9 +24,13 @@ from typing import Any, Iterable, Optional
 
 from tp_deck.uline_cache import tier_price
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
-DRAFT_PATH = Path(__file__).resolve().parent / "uline_draft.json"
+# Persistent user data lives outside the install directory so updates cannot
+# wipe it; see tp_deck/user_data.py for the legacy fallback and migration.
+DRAFT_PATH = user_data_path("uline_draft.json")
 DEFAULT_EXPORT_FOLDER = "Uline Exports"
 
 CSV_HEADER = [

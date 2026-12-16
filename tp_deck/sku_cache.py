@@ -8,9 +8,13 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from tp_deck.user_data import user_data_path
+
 logger = logging.getLogger("tpdeck")
 
-CACHE_PATH = Path(__file__).resolve().parent / "sku_location_cache.json"
+# Persistent user data lives outside the install directory so updates cannot
+# wipe it; see tp_deck/user_data.py for the legacy fallback and migration.
+CACHE_PATH = user_data_path("sku_location_cache.json")
 PROMPT_TTL_SECONDS = 24 * 60 * 60
 _PROMPTS_KEY = "_prompts"
 UNKNOWN_LOCATION = "Unknown"

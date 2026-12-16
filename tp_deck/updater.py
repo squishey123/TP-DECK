@@ -335,16 +335,14 @@ def extract_payload(zip_path: Path, dest: Path) -> Path:
     raise RuntimeError("Update zip did not contain TP-DECK.bat.")
 
 
-# The files an installed update must never lose. The build zip excludes them,
-# the helper's robocopy excludes them, and the app snapshots them before the
-# helper runs, so an update can only keep them, never wipe them.
-KEEP_FILE_NAMES = (
-    "settings.json",
-    "sku_overrides.json",
-    "sku_location_cache.json",
-    "uline_cache.json",
-    "uline_draft.json",
-)
+# The files an installed update must never lose. Since v0.4.4 the live copies
+# live OUTSIDE the install directory (tp_deck/user_data.py, migrated on first
+# startup), so updates cannot reach them at all. These names still protect the
+# LEGACY in-package copies for installs that have not migrated yet: the build
+# zip excludes most of them, the helper's robocopy excludes them, and the app
+# snapshots them before the helper runs. Imported from user_data so the list
+# can never drift from the data-directory design.
+from tp_deck.user_data import KEEP_FILE_NAMES
 
 
 def snapshot_keep_files(root: Path) -> Optional[Path]:
