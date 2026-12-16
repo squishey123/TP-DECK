@@ -72,11 +72,13 @@ jobs:
             foreach ($candidate in $releases) {
               if ("$candidate" -ne "$tag") { $prev = "$candidate"; break }
             }
-            if (-not $prev) {
-              Write-Host "No earlier release to compare against, so the placeholder body stays."
+            if (-not $prev -or $prev -notmatch '^v[0-9]') {
+              Write-Host "No earlier release tag to compare against (got '$prev'), so the placeholder body stays."
               exit 0
             }
-            $subjects = gh api "repos/$repo/compare/$prev...$sha" --jq '.commits[].commit_message | split("\n")[0]'
+            # The compare endpoint nests each message under .commits[].commit.message;
+            # a flat .commit_message matches nothing and silently yields no subjects.
+            $subjects = gh api "repos/$repo/compare/$prev...$sha" --jq '.commits[].commit.message | split("\n")[0]'
             $headings = @("New", "Fixed", "Docs", "Tests", "Other")
             $kindToHeading = @{ feat = "New"; fix = "Fixed"; docs = "Docs"; test = "Tests" }
             $buckets = [ordered]@{}
@@ -119,6 +121,9 @@ jobs:
             Set-Content -Path $notesFile -Value ($body -join "`r`n") -Encoding utf8NoBOM
             gh release edit "$tag" --repo "$repo" --notes-file "$notesFile"
             $check = gh api "repos/$repo/releases/tags/$tag" --jq ".body | length"
+            if ("$check" -notmatch '^\d+$') {
+              throw "Notes verification for $tag did not return a body length (got: $check)"
+            }
             if ([int]"$check" -lt 100) {
               throw "Release notes for $tag came back only $check characters long"
             }
