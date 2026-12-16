@@ -56,6 +56,8 @@ DEFAULTS: dict[str, str] = {
     ),
     "shipstation_footer": "[class*=\"count-container\"]",
     "shipstation_items": "[class*=\"shipment-items-section-content\"]",
+    "shipstation_item_sku": "[class*=\"item-sku\"]",
+    "shipstation_quantity": "[class*=\"quantity-text\"]",
     "shipstation_drawer": "[class*=\"drawer-container\"]",
 }
 

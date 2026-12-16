@@ -22,8 +22,17 @@ _FOOTER = re.compile(
 )
 _SKU = re.compile(r"SKU:\s*(\S+)", re.IGNORECASE)
 _QTY = re.compile(r"(?:Qty|Quantity)\s*[:x]?\s*(\d+)", re.IGNORECASE)
+# The current drawer prints quantity as a bare number right after the SKU
+# token ("SKU: 85097 2 $21.90"); there is no "Qty:" label to match.
+_QTY_TAIL = re.compile(r"\s+(\d{1,6})(?![\d.,])")
 _FRESH_SECONDS = 120
 _SYNC_CAP_SECONDS = 180
+# How long the store menu may stay unreadable before giving up on sync
+# confirmation. A healthy menu reads in well under a second; waiting out
+# the full cap only stalls the cycle.
+_STORE_READ_GRACE_SECONDS = 30
+_ITEM_SKU_DEFAULT = '[class*="item-sku"]'
+_QUANTITY_DEFAULT = '[class*="quantity-text"]'
 
 StoreProgress = Callable[[int, int, str], Awaitable[None]]
 
@@ -120,10 +129,16 @@ def parse_shipment_items(text: str) -> list[tuple[str, int, bool]]:
         if not sku:
             continue
         qty_match = _QTY.search(part)
-        if qty_match is None:
+        if qty_match is not None:
+            found.append((sku, max(1, int(qty_match.group(1))), False))
+            continue
+        # Current drawer layout: the quantity cell is a bare number after
+        # the SKU token. A price ("$21.90") or nothing follows otherwise.
+        tail = _QTY_TAIL.match(part[match.end():])
+        if tail is None:
             found.append((sku, 1, True))
         else:
-            found.append((sku, max(1, int(qty_match.group(1))), False))
+            found.append((sku, max(1, int(tail.group(1))), False))
     return found
 
 
@@ -206,7 +221,8 @@ async def _click_update_all(page: Page, locators: dict[str, str]) -> bool:
 
 
 _BUSY_STATUS = re.compile(
-    r"\b(updating|syncing|refreshing|queued|in progress)\b",
+    r"\b(importing|updating|syncing|refreshing|queued|in progress"
+    r"|background)\b",
     re.IGNORECASE,
 )
 
@@ -216,16 +232,193 @@ def _store_done(
     previous: Optional[datetime],
     now: datetime,
 ) -> bool:
-    """A store is done when Last updated is recent and it is not still syncing.
+    """A store is done when it is not still syncing and ShipStation touched
+    its Last updated stamp.
 
-    A timestamp that was already fresh before Update All counts immediately,
-    so a second sync does not wait out the cap.
+    Two completion signals, either one suffices once no busy word remains:
+    the stamp is recent (within _FRESH_SECONDS), or it changed since before
+    Update All was clicked. Freshness alone is time-limited — a poll that
+    stalls past the window would never see completion again and the sync
+    would run to its full cap.
     """
-    del previous
     if _BUSY_STATUS.search(text or ""):
         return False
     updated = parse_updated(text)
-    return updated is not None and is_fresh(updated, now)
+    if updated is None:
+        return False
+    if is_fresh(updated, now):
+        return True
+    return previous is not None and updated != previous
+
+
+_LOADING_JS = """() => {
+    let count = 0;
+    for (const el of document.querySelectorAll(
+        '[class*=\"loading\"], [class*=\"spinner\"], [class*=\"skeleton\"]'
+    )) {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        if (
+            style.display !== 'none'
+            && style.visibility !== 'hidden'
+            && rect.width > 0
+            && rect.height > 0
+        ) {
+            count += 1;
+        }
+    }
+    return count;
+}"""
+
+
+async def _grid_loader_count(page: Page) -> int:
+    try:
+        return int(await page.evaluate(_LOADING_JS) or 0)
+    except Exception:
+        return 0
+
+
+async def _wait_for_grid_reload(
+    page: Page,
+    before_ids: frozenset[str],
+    timeout_s: float = 15.0,
+) -> bool:
+    """Wait for the reload cycle to finish: rows clear, then come back stable.
+
+    Waiting only for an order-number cell to be visible races the old rows:
+    they still match while ShipStation unmounts them (live runs show rows
+    clearing ~0.3 s after the click and returning ~1 s later), so a scrape
+    that starts immediately can read the pre-reload grid. When no churn
+    shows up within three seconds the click is treated as a no-op.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    evidence_deadline = loop.time() + 3.0
+    started = False
+    stable_ids: Optional[frozenset[str]] = None
+    stable_since = 0.0
+    while loop.time() < deadline:
+        rows = await _grid_rows(page)
+        ids = frozenset(row["id"] for row in rows if row["id"])
+        spinners = await _grid_loader_count(page)
+        if not started:
+            if not ids or spinners > 0 or ids != before_ids:
+                started = True
+            elif loop.time() >= evidence_deadline:
+                logger.info(
+                    "ShipStation reload showed no grid churn; keeping %s row(s)",
+                    len(ids),
+                )
+                return False
+        else:
+            if ids and spinners == 0:
+                if stable_ids == ids and loop.time() - stable_since >= 0.6:
+                    logger.info("ShipStation grid reloaded with %s row(s)", len(ids))
+                    return True
+                if stable_ids != ids:
+                    stable_ids = ids
+                    stable_since = loop.time()
+            else:
+                stable_ids = None
+        await asyncio.sleep(0.25)
+    logger.warning("ShipStation grid reload did not settle within %ss", timeout_s)
+    return False
+
+
+async def _read_item_rows(
+    page: Page,
+    items_selector: str,
+    sku_selector: str = _ITEM_SKU_DEFAULT,
+    qty_selector: str = _QUANTITY_DEFAULT,
+) -> list[tuple[str, Optional[int]]]:
+    """Read (sku, qty) pairs from the drawer's ARIA item table.
+
+    The current drawer prints quantity as a bare number inside innerText,
+    so text parsing cannot tell it apart from other digits; the table
+    cells can ([role=row] rows with an [class*=item-sku] label and a
+    [class*=quantity-text] value). An empty list means that layout is not
+    present and callers fall back to parse_shipment_items.
+    """
+    js = """
+([itemsSelector, skuSelector, qtySelector]) => {
+    const out = [];
+    for (const section of document.querySelectorAll(itemsSelector)) {
+        for (const row of section.querySelectorAll('[role="row"]')) {
+            if (!row.querySelector('[role="cell"]')) continue;
+            const skuEl = row.querySelector(skuSelector);
+            const source = skuEl || row;
+            const text = (source.innerText || '').replace(/\\s+/g, ' ').trim();
+            const match = text.match(/SKU:\\s*(\\S+)/i);
+            if (!match) continue;
+            let qty = null;
+            const qtyEl = row.querySelector(qtySelector);
+            if (qtyEl) {
+                const digits = (qtyEl.innerText || '').replace(/[^0-9]/g, '');
+                if (digits) qty = parseInt(digits, 10);
+            }
+            out.push({ sku: match[1], qty });
+        }
+    }
+    return out;
+}
+"""
+    try:
+        snapshot = await page.evaluate(
+            js, [items_selector, sku_selector, qty_selector]
+        )
+    except Exception as exc:
+        logger.info("ShipStation item table unreadable: %s", exc)
+        return []
+    rows: list[tuple[str, Optional[int]]] = []
+    for item in snapshot or []:
+        if not isinstance(item, dict):
+            continue
+        sku = str(item.get("sku") or "").strip().rstrip(",.;")
+        if not sku:
+            continue
+        qty = item.get("qty")
+        rows.append((sku, int(qty) if isinstance(qty, int) and qty > 0 else None))
+    return rows
+
+
+async def _drawer_header(page: Page, drawer_selector: str) -> str:
+    """The drawer's opening text, where '<store>: Order # <number>' lives."""
+    try:
+        text = await page.evaluate(
+            """(selector) => {
+                const drawer = document.querySelector(selector);
+                return drawer
+                    ? (drawer.innerText || '').replace(/\\s+/g, ' ').slice(0, 300)
+                    : '';
+            }""",
+            drawer_selector,
+        )
+    except Exception:
+        return ""
+    return str(text or "")
+
+
+def _identity_matches(
+    header: str,
+    url: str,
+    expected_order: str,
+    row_id: str,
+) -> bool:
+    """True when the open drawer provably belongs to the clicked order.
+
+    The drawer header carries 'Order # <number>' and ShipStation ends the
+    drawer URL with the grid row id. Either signal proves which order is
+    open even when two orders list identical items, which text-diffing
+    against the previous order cannot tell apart.
+    """
+    order = (expected_order or "").strip()
+    if order and re.search(
+        r"Order\s*#\s*" + re.escape(order), header or "", re.IGNORECASE
+    ):
+        return True
+    if row_id and row_id in (url or ""):
+        return True
+    return False
 
 
 async def sync_stores(
@@ -257,6 +450,7 @@ async def sync_stores(
         logger.warning("Could not click ShipStation Update All; reloading the grid")
     else:
         deadline = asyncio.get_running_loop().time() + _SYNC_CAP_SECONDS
+        unreadable_since: Optional[float] = None
         while True:
             await asyncio.sleep(0)
             try:
@@ -266,14 +460,22 @@ async def sync_stores(
             now = datetime.now()
             stores = await _read_stores(page)
             if not stores:
-                if asyncio.get_running_loop().time() >= deadline:
+                loop_now = asyncio.get_running_loop().time()
+                if unreadable_since is None:
+                    unreadable_since = loop_now
+                elif (
+                    loop_now - unreadable_since >= _STORE_READ_GRACE_SECONDS
+                    or loop_now >= deadline
+                ):
                     logger.warning(
-                        "ShipStation store list was not visible after %ss",
-                        _SYNC_CAP_SECONDS,
+                        "ShipStation store list was unreadable for %ss; "
+                        "continuing without sync confirmation",
+                        int(loop_now - unreadable_since),
                     )
                     break
                 await asyncio.sleep(0.5)
                 continue
+            unreadable_since = None
             total = max(1, len(stores))
             done = 0
             pending = ""
@@ -317,6 +519,8 @@ async def sync_stores(
     logger.info("ShipStation refresh buttons matched: %s (%s)", count, selector)
     if count != 1:
         logger.warning("Expected 1 ShipStation refresh button, found %s", count)
+    before_ids = frozenset(row["id"] for row in await _grid_rows(page) if row["id"])
+    clicked = False
     if count < 1:
         logger.warning("ShipStation reload was not clicked: button missing")
     else:
@@ -324,16 +528,22 @@ async def sync_stores(
             button = buttons.first
             await button.wait_for(state="visible", timeout=5000)
             await button.evaluate("el => el.click()")
+            clicked = True
         except Exception as exc:
             logger.warning("ShipStation reload was not clicked: %s", exc)
-    try:
-        await page.locator('[data-column="order-number"]').first.wait_for(
-            state="visible",
-            timeout=15000,
-        )
-    except Exception:
-        logger.info("ShipStation order rows were not visible after reload")
-    await asyncio.sleep(0.75)
+    if clicked:
+        # Wait for the rows to actually churn instead of matching the old,
+        # still-mounted grid and scraping pre-reload data.
+        await _wait_for_grid_reload(page, before_ids)
+    else:
+        try:
+            await page.locator('[data-column="order-number"]').first.wait_for(
+                state="visible",
+                timeout=15000,
+            )
+        except Exception:
+            logger.info("ShipStation order rows were not visible after reload")
+        await asyncio.sleep(0.75)
 
 
 async def _grid_rows(page: Page) -> list[dict[str, str]]:
@@ -649,21 +859,43 @@ async def _wait_for_item_text(
     items_selector: str,
     drawer_selector: str,
     previous: str = "",
+    expected_order: str = "",
+    row_id: str = "",
 ) -> str:
-    """Wait until the drawer shows SKU lines that are not the previous order."""
+    """Wait until the drawer shows SKU lines for the order that was clicked.
+
+    Identity comes first: the drawer header carries 'Order # <number>' and
+    the URL ends with the grid row id, so two orders listing identical
+    items no longer look like a stale drawer. Text-diffing against the
+    previous order remains the fallback when neither signal is present.
+    """
     deadline = asyncio.get_running_loop().time() + 15
     expanded = False
     prior = previous.strip()
     while asyncio.get_running_loop().time() < deadline:
         text = await _read_item_text(page, items_selector, drawer_selector)
-        fresh = text.strip() != prior
-        if fresh and re.search(r"SKU\s*:", text, re.IGNORECASE):
-            return text
+        if re.search(r"SKU\s*:", text, re.IGNORECASE):
+            header = (
+                await _drawer_header(page, drawer_selector)
+                if expected_order or row_id
+                else ""
+            )
+            if _identity_matches(header, page.url, expected_order, row_id):
+                return text
+            if text.strip() != prior:
+                return text
         if not expanded:
             expanded = True
             await _expand_drawer_items(page, items_selector, drawer_selector)
         await asyncio.sleep(0.25)
     text = await _read_item_text(page, items_selector, drawer_selector)
+    header = (
+        await _drawer_header(page, drawer_selector)
+        if expected_order or row_id
+        else ""
+    )
+    if _identity_matches(header, page.url, expected_order, row_id):
+        return text
     if text.strip() == prior:
         return ""
     return text
@@ -674,6 +906,7 @@ async def _open_items(
     row_id: str,
     items_selector: str,
     drawer_selector: str,
+    expected_order: str = "",
 ) -> str:
     """Open the order drawer and return its item text.
 
@@ -711,6 +944,8 @@ async def _open_items(
         items_selector,
         drawer_selector,
         previous,
+        expected_order=expected_order,
+        row_id=row_id,
     )
     if not re.search(r"SKU\s*:", text, re.IGNORECASE):
         raise RuntimeError("the order drawer did not list any SKUs")
@@ -761,12 +996,16 @@ async def _lines_from_drawer(
     sku: str,
     items_selector: str,
     drawer_selector: str,
+    item_sku_selector: str = _ITEM_SKU_DEFAULT,
+    qty_selector: str = _QUANTITY_DEFAULT,
 ) -> Optional[list[tuple[str, str, str, int]]]:
     """Read every SKU from the order drawer. None means it did not open."""
     if not await _has_order_button(page, row_id):
         return None
     try:
-        text = await _open_items(page, row_id, items_selector, drawer_selector)
+        text = await _open_items(
+            page, row_id, items_selector, drawer_selector, expected_order=order_id
+        )
     except Exception as exc:
         logger.warning("Could not open store order %s: %s", order_id, exc)
         return None
@@ -774,6 +1013,19 @@ async def _lines_from_drawer(
         item for item in parse_shipment_items(text) if is_usable_sku(item[0])
     ]
     chosen = parsed
+    # The drawer's ARIA item table carries the real quantity; innerText
+    # prints it as a bare number that text parsing cannot trust.
+    table_rows = await _read_item_rows(
+        page, items_selector, item_sku_selector, qty_selector
+    )
+    if table_rows:
+        dom_chosen = [
+            (item_sku, qty or 1, qty is None)
+            for item_sku, qty in table_rows
+            if is_usable_sku(item_sku)
+        ]
+        if dom_chosen:
+            chosen = dom_chosen
     if not chosen and is_usable_sku(sku):
         chosen = [(sku, 1, True)]
     lines: list[tuple[str, str, str, int]] = []
@@ -817,6 +1069,10 @@ async def scrape_store_orders(
     rows = await _collect_grid(page, locators["shipstation_footer"])
     lines: list[tuple[str, str, str, int]] = []
     items_selector = locators["shipstation_items"]
+    item_sku_selector = (
+        locators.get("shipstation_item_sku") or _ITEM_SKU_DEFAULT
+    )
+    qty_selector = locators.get("shipstation_quantity") or _QUANTITY_DEFAULT
     drawer_selector = (
         locators.get("shipstation_drawer") or "[class*='drawer-container']"
     )
@@ -856,6 +1112,8 @@ async def scrape_store_orders(
                 "",
                 items_selector,
                 drawer_selector,
+                item_sku_selector,
+                qty_selector,
             )
             if drawer:
                 lines.extend(drawer)
@@ -893,6 +1151,8 @@ async def scrape_store_orders(
             sku,
             items_selector,
             drawer_selector,
+            item_sku_selector,
+            qty_selector,
         )
         if drawer:
             lines.extend(drawer)
